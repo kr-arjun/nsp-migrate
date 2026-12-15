@@ -3,7 +3,7 @@
 
 Safety rules:
   * An account that is already in an NSP is checked, not assumed done. If its profile has no inbound
-    AzureDatabricksServerless rule (or only another region's tag), it is in enforced mode, or its public
+    AzureDatabricksServerless rule (or only another region's tag), or its public
     network access is 'Secured by perimeter', it is listed as manual action and left unchanged.
   * Legacy subnet rules are removed only after the association has been re-read from Azure and verified.
     A failed association removes nothing; a failed removal restores the rules already removed.
@@ -87,7 +87,7 @@ LOGGER = logging.getLogger("nsp-migrate")
 
 FAILING = {"NOT_MIGRATED", "UNSAFE_NO_TAG", "UNSAFE_SECURED_BY_PERIMETER"}
 MANUAL = FAILING | {
-    "WARN_REGION_MISMATCH", "WARN_ENFORCED", "WARN_PENDING", "REVIEW_UNKNOWN_SUBNET",
+    "WARN_REGION_MISMATCH", "WARN_PENDING", "REVIEW_UNKNOWN_SUBNET",
 }
 
 
@@ -405,7 +405,13 @@ def classify(account: dict, configurations: list[dict], is_dbfs: bool) -> tuple[
             note + f"; tags {configuration['tags']} do not cover '{account['location']}'"
         )
     if configuration["mode"].lower() == "enforced":
-        return "WARN_ENFORCED", note + "; transition mode is recommended"
+        note += "; Databricks recommends transition mode (enforced mode blocks every service not onboarded to the NSP)"
+        if known:
+            note += (
+                "; legacy subnet rules are still present and are bypassed in enforced mode, so "
+                "classic compute or service-endpoint traffic that relies on them stops working"
+            )
+        return "WARN_ENFORCED", note
     if configuration["state"] and configuration["state"].lower() != "succeeded":
         return "WARN_PENDING", note + f"; provisioning state {configuration['state']}"
     return ("OK_LEFTOVER" if known else "OK"), note
@@ -840,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
 
         eligible: list[tuple[dict, str, str | None, str]] = []
         manual: list[str] = []
+        warnings: list[str] = []
         errors: list[str] = []
         for account in accounts:
             name, location = account["name"], account["location"]
@@ -875,6 +882,9 @@ def main(argv: list[str] | None = None) -> int:
             elif status == "OK_LEFTOVER":
                 if args.remove_serverless_service_endpoints:
                     eligible.append((account, status, None, "cleanup"))
+            elif status == "WARN_ENFORCED":
+                # Valid configuration (Databricks traffic matches the NSP rule); reported, not a failure.
+                warnings.append(f"{name}: {note}")
             elif status in MANUAL:
                 manual.append(f"{name}: {status}: {note}")
 
@@ -927,6 +937,10 @@ def main(argv: list[str] | None = None) -> int:
             LOGGER.info("No Storage Account needs an association or a rule removal.")
 
         errors.extend(apply_errors)
+        if warnings:
+            LOGGER.warning("Warnings (no action required, nothing was changed on these accounts):")
+            for item in warnings:
+                LOGGER.warning("- %s", item)
         if manual:
             LOGGER.warning("Manual action needed (nothing was changed on these accounts):")
             for item in manual:

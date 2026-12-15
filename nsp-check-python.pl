@@ -319,7 +319,13 @@ def classify(account: dict, configurations: list[dict], is_dbfs: bool) -> tuple[
             note + f"; tags {configuration['tags']} do not cover '{account['location']}'"
         )
     if configuration["mode"].lower() == "enforced":
-        return "WARN_ENFORCED", note + "; transition mode is recommended"
+        note += "; Databricks recommends transition mode (enforced mode blocks every service not onboarded to the NSP)"
+        if known:
+            note += (
+                "; legacy subnet rules are still present and are bypassed in enforced mode, so "
+                "classic compute or service-endpoint traffic that relies on them stops working"
+            )
+        return "WARN_ENFORCED", note
     if configuration["state"] and configuration["state"].lower() != "succeeded":
         return "WARN_PENDING", note + f"; provisioning state {configuration['state']}"
     return ("OK_LEFTOVER" if known else "OK"), note
