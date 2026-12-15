@@ -39,6 +39,7 @@
       * Exact region -> service-tag matching (the original mapped southwestus to WestUS) and no silent fallback to the global tag.
       * Accounts whose rules are inert (firewall default Allow, or public access Disabled) are skipped; accounts with public access SecuredByPerimeter
         are reported as needing manual action; Databricks-looking subnets from unlisted subscriptions are reported for review and never touched.
+      * Enforced-mode associations are reported as a warning only (exit code unchanged); the mode is never changed.
       * One account failing does not stop the others; the transcript is always closed; exit code 0 = clean, 1 = manual action needed, 2 = errors.
 .EXAMPLE
     ./nsp-migrate-script.ps1 -Subscription_Id "<sub>" -Resource_Group "<rg>" -Azure_Region "<region>" -Dry_Run_Mode true -Interactive false
@@ -284,7 +285,7 @@ function Invoke-Main {
     if ($names.Count -gt 0) {
         Write-Host "Filtering for specified Storage Accounts: $($names -join ', ')"
         $nameList = ($names | ForEach-Object { "'$_'" }) -join ','
-        $kql = "resources | where type =~ 'microsoft.storage/storageaccounts' | where name in~ ($nameList) | project id, name, location, pe = array_length(properties.privateEndpointConnections), publicAccess = tostring(properties.publicNetworkAccess), defaultAction = tostring(properties.networkAcls.defaultAction)"
+        $kql = "resources | where type =~ 'microsoft.storage/storageaccounts' | where name in~ ($nameList) | extend rulesText = tostring(properties.networkAcls.virtualNetworkRules) | extend isKnown = rulesText has_any (dynamic([$guidList])), isSuspect = rulesText matches regex '$ruleRegex' | project id, name, location, isKnown, isSuspect, pe = array_length(properties.privateEndpointConnections), publicAccess = tostring(properties.publicNetworkAccess), defaultAction = tostring(properties.networkAcls.defaultAction)"
     } else {
         Write-Host "No specific Storage Accounts provided; querying all Storage Accounts with Databricks serverless subnet rules."
         $kql = "resources | where type =~ 'microsoft.storage/storageaccounts' $rulePart $projection"
@@ -316,6 +317,7 @@ function Invoke-Main {
                 Write-Host -ForegroundColor Red "MANUAL ACTION: $msg"; $script:Manual.Add($msg); $script:Counts.ManualAction++ }
             default {
                 $msg = "$($ssa.name): $status ($($st.Detail))"
+                if ($status -eq 'WARN_ENFORCED' -and $ssa.known -gt 0) { $msg += " Legacy subnet rules are still present and are bypassed in enforced mode, so classic compute or service-endpoint traffic that relies on them stops working." }
                 Write-Host -ForegroundColor Yellow "WARNING: $msg"; $script:Warnings.Add($msg); $script:Counts.Warnings++ }
         }
     }

@@ -130,6 +130,7 @@ function Invoke-Main {
                 'INFO_RULES_INERT'      { "legacy rules have no effect (public access '$($ssa.publicAccess)', default action '$($ssa.defaultAction)'); cleanup optional" }
                 'REVIEW_UNKNOWN_SUBNET' { 'subnet rule looks like Databricks serverless but its subscription is not in the known list; confirm before removing' }
                 'UNSAFE_SECURED_BY_PERIMETER' { "public network access is SecuredByPerimeter: serverless access to Unity Catalog external locations fails. $($st.Detail)" }
+                'WARN_ENFORCED' { if ($ssa.known -gt 0) { "$($st.Detail) Legacy subnet rules are still present and are bypassed in enforced mode, so classic compute or service-endpoint traffic that relies on them stops working." } else { $st.Detail } }
                 default { $st.Detail }
             }
         } catch { $row.Status = 'UNKNOWN_ERROR'; $row.Notes = $_.Exception.Message }

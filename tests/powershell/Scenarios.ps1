@@ -114,3 +114,19 @@ Scn 'C11' 'check: legacy rule but firewall default Allow -> INFO_RULES_INERT, ex
     param($r) Verdict ($r.Out -match 'INFO_RULES_INERT' -and $r.Exit -eq 0) "inert shown=$($r.Out -match 'INFO_RULES_INERT') exit=$($r.Exit)" }
 Scn 'C12' 'check: Databricks-looking subnet from an unlisted subscription -> REVIEW_UNKNOWN_SUBNET' $C { Add-Account a1 -Rules @($Suspect) } @{} {
     param($r) Verdict ($r.Out -match 'REVIEW_UNKNOWN_SUBNET') "reported=$($r.Out -match 'REVIEW_UNKNOWN_SUBNET')" }
+Scn 'M30' 'enforced-mode association with a legacy rule + remove flag: warning only (exit 0), nothing removed or changed (fixed only)' $M {
+    Add-Account a1 -Assoc @{ profile = 'corp-profile'; mode = 'Enforced'; tags = @('AzureDatabricksServerless.EastUS2') } } @{ Remove_Serverless_ServiceEndpoints = $true } {
+    param($r) $ok = ((Called 'New-Az|Remove-Az') -eq 0 -and $r.Exit -eq 0 -and $r.Out -match 'WARN_ENFORCED' -and $r.Out -match 'bypassed in enforced mode')
+    Verdict $ok "calls=$(Called 'New-Az|Remove-Az') exit=$($r.Exit) warned=$($r.Out -match 'WARN_ENFORCED') note=$($r.Out -match 'bypassed in enforced mode')" } 'fixed'
+Scn 'C13' 'check: enforced-mode association -> WARN_ENFORCED with the legacy-rule note, exit 0 (fixed only)' $C {
+    Add-Account a1 -Assoc @{ profile = 'corp-profile'; mode = 'Enforced'; tags = @('AzureDatabricksServerless.EastUS2') } } @{} {
+    param($r) Verdict ($r.Out -match 'WARN_ENFORCED' -and $r.Out -match 'bypassed in enforced mode' -and $r.Exit -eq 0) "exit=$($r.Exit) warned=$($r.Out -match 'WARN_ENFORCED')" } 'fixed'
+Scn 'M31' 'named account whose legacy rule is inert (default Allow): skipped, not associated (fixed only)' $M {
+    Add-Account acct1 -Default 'Allow' } @{ Storage_Account_Names = 'acct1' } {
+    param($r) Verdict (-not (Assoc acct1) -and (Called 'New-Az') -eq 0 -and $r.Exit -eq 0) "associated=$([bool](Assoc acct1)) calls=$(Called 'New-Az') exit=$($r.Exit)" } 'fixed'
+Scn 'M32' 'named account with no legacy rule and no NSP: associated, as the README documents for named mode (fixed only)' $M {
+    Add-Account acct1 -Rules @() } @{ Storage_Account_Names = 'acct1' } {
+    param($r) Verdict ([bool](Assoc acct1) -and $r.Exit -eq 0) "associated=$([bool](Assoc acct1)) exit=$($r.Exit)" } 'fixed'
+Scn 'M33' 'named enforced account: the legacy-rule note appears in named mode too (fixed only)' $M {
+    Add-Account acct1 -Assoc @{ profile = 'corp-profile'; mode = 'Enforced'; tags = @('AzureDatabricksServerless.EastUS2') } } @{ Storage_Account_Names = 'acct1' } {
+    param($r) Verdict ($r.Out -match 'bypassed in enforced mode' -and $r.Exit -eq 0) "note=$($r.Out -match 'bypassed in enforced mode') exit=$($r.Exit)" } 'fixed'

@@ -9,7 +9,7 @@ This directory holds a regression suite that runs the PowerShell scripts against
 | | Baseline | Current |
 |---|---|---|
 | Scenarios behaving correctly (37 applicable) | 7 | **37 of 37** |
-| New-capability scenarios (4, no baseline equivalent) | n/a | 4 of 4 |
+| New-capability scenarios (9, no baseline equivalent) | n/a | 9 of 9 |
 | Cmdlet and parameter names checked against the installed Az modules | pass | pass (0 problems) |
 
 The scripts were also run against real Azure (see "Live verification" below).
@@ -64,7 +64,7 @@ Each was reproduced, either in the mock or by probing PowerShell and the Az cmdl
 - Boolean parameters are validated: `true/false/1/0/yes/no`; anything else is an error.
 - Resource Graph is paged (1000 per page with `SkipToken`). A failed query is an error (exit 2).
 - Lookups are fail-closed: a failed deny-assignment or NSP lookup skips that account and reports an error; other accounts still run.
-- "Already associated" is classified (OK, no Databricks rule, wrong region, enforced mode, still provisioning). Anything but OK is listed as manual action (exit 1). An account can be in only one NSP, so the script does not add a second one.
+- "Already associated" is classified (OK, no Databricks rule, wrong region, enforced mode, still provisioning). A profile with no Databricks rule and public access `SecuredByPerimeter` are listed as manual action (exit 1); a region mismatch, enforced mode and a still-provisioning association are reported as warnings (exit 0, nothing changed). Enforced mode is valid, because Databricks traffic still matches the NSP rule, but Databricks recommends transition mode; if legacy subnet rules are still present the warning says they are bypassed in enforced mode. An account can be in only one NSP, so the script does not add a second one.
 - The profile and its rule are checked separately. A profile missing its rule is repaired, and the rule must be readable afterwards.
 - Legacy rules are removed only after the association is re-read and verified, after a wait (`-Propagation_Wait_Seconds`, default 60; there is no documented propagation SLA, so this is a conservative guess). If a removal fails, rules already removed are restored. Removal now also applies to accounts migrated earlier.
 - Exact region-to-tag matching against the live `AzureDatabricksServerless.*` list (built-in list as fallback). An unknown region is not associated unless `-Use_Global_Profile true`.
@@ -104,9 +104,11 @@ New parameters: `-Propagation_Wait_Seconds` and `-Verify_Timeout_Seconds` on `ns
 | M24 | live tag list unavailable | n/a | pass (fallback) |
 | M25 | DBFS account untouched | ok | pass |
 | C01-C09 | `nsp-check`: 250 accounts, Graph/lookup failures, unsafe association, region mismatch, private endpoint note, transcript, exit codes | 3 ok, 5 **DEFECT**, 1 n/a | 9 pass |
+| M30, C13 | enforced-mode association with a legacy rule and the removal flag: warning only, exit 0, nothing removed; same status and note in `nsp-check` | n/a | pass |
+| M31-M33 | named mode: an inert account is skipped, an account with no legacy rule is still associated (as the README documents), the enforced-mode note appears | n/a | pass |
 | M26-M29, C10-C12 | `SecuredByPerimeter` flagged and not cleaned up; inert rules not migrated; unlisted Databricks-looking subnet reported and never touched; same three in `nsp-check` | all **DEFECT** (not handled) | all pass |
 
-Totals: baseline 7 correct and 30 defective of 37 applicable scenarios; current 41 of 41 (including the 4 new-capability scenarios).
+Totals: baseline 7 correct and 30 defective of 37 applicable scenarios; current 46 of 46 (including the 9 new-capability scenarios).
 
 ## Live verification
 

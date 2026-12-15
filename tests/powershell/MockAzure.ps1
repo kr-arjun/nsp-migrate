@@ -55,6 +55,12 @@ function Search-AzGraph {
         if ($Query -match 'name in~? \(([^)]*)\)') { $names = [regex]::Matches($Matches[1], "'([^']+)'") | ForEach-Object { $_.Groups[1].Value } }
         foreach ($a in $W.Accounts.Values) {
             if ($names -and ($names -notcontains $a.name)) { continue }
+            if ($Query -notmatch 'mv-expand') {   # named-account form: one row per named account with account-level flags, accounts without rules included
+                $known = @($a.rules | Where-Object { $guids -contains (($_ -split '/')[2]) }).Count -gt 0
+                $suspect = @($a.rules | Where-Object { $_ -match '(?i)/resourcegroups/prod-[^/]*-snp-|/virtualnetworks/kaas-vnet/' }).Count -gt 0
+                $rows += [pscustomobject]@{ id = $a.id; name = $a.name; location = $a.location; isKnown = $known; isSuspect = $suspect; pe = $a.pe; publicAccess = $a.public; defaultAction = $a.default }
+                continue
+            }
             foreach ($r in $a.rules) {
                 $known = $guids -contains (($r -split '/')[2]); $suspect = $r -match '(?i)/resourcegroups/prod-[^/]*-snp-|/virtualnetworks/kaas-vnet/'
                 if ($known -or $suspect) { $rows += [pscustomobject]@{ id = $a.id; name = $a.name; location = $a.location; isKnown = $known; isSuspect = $suspect; pe = $a.pe; publicAccess = $a.public; defaultAction = $a.default } }
