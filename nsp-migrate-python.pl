@@ -9,6 +9,9 @@ Safety rules:
     A failed association removes nothing; a failed removal restores the rules already removed.
   * A failed query or lookup is an error for that account, never "nothing to do".
 
+  * Accounts named with --storage-account-names are always evaluated and, if they are not in an NSP, associated
+    (even without a legacy rule); inert rules and unlisted Databricks-looking subnets are still recognised.
+
 Exit code: 0 nothing left to do, 1 manual action needed, 2 errors.
 """
 
@@ -218,33 +221,43 @@ def parse_storage_names(raw_names: list[str] | None) -> list[str]:
 
 
 def build_storage_query(storage_names: list[str]) -> str:
-    """One row per legacy subnet rule on accounts that carry a Databricks serverless rule.
+    """Discovery: one row per legacy subnet rule on accounts that carry a Databricks serverless rule.
 
-    Named accounts are filtered the same way, so an account without a legacy rule is not touched.
+    Explicitly named accounts are always returned (the README documents that they are targeted for
+    association), with account-level isKnown/isSuspect flags so they are classified the same way.
     """
     subnet_ids = ", ".join(f'"{item}"' for item in SERVERLESS_SUBNET_IDS)
     query = (
         "resources "
         "| where type =~ 'microsoft.storage/storageaccounts' "
     )
-    if storage_names:
-        names = ", ".join(
-            "'" + name.replace("'", "''") + "'" for name in storage_names
-        )
-        query += f"| where name in~ ({names}) "
-    query += (
-        "| where array_length(properties.networkAcls.virtualNetworkRules) > 0 "
-        "| mv-expand vnr = properties.networkAcls.virtualNetworkRules "
-        "| extend ruleId = tostring(vnr.id) "
-        f"| extend isKnown = ruleId has_any (dynamic([{subnet_ids}])), "
-        f"isSuspect = ruleId matches regex '{SUSPECT_PATTERN}' "
-        "| where isKnown or isSuspect "
+    projection = (
         "| project id, name, location, resourceGroup, isKnown, isSuspect, "
         "publicAccess = tostring(properties.publicNetworkAccess), "
         "defaultAction = tostring(properties.networkAcls.defaultAction), "
         "pe = array_length(properties.privateEndpointConnections)"
     )
-    return query
+    if storage_names:
+        names = ", ".join(
+            "'" + name.replace("'", "''") + "'" for name in storage_names
+        )
+        return (
+            query + f"| where name in~ ({names}) "
+            "| extend rulesText = tostring(properties.networkAcls.virtualNetworkRules) "
+            f"| extend isKnown = rulesText has_any (dynamic([{subnet_ids}])), "
+            f"isSuspect = rulesText matches regex '{SUSPECT_PATTERN}' "
+            + projection
+        )
+    return (
+        query
+        + "| where array_length(properties.networkAcls.virtualNetworkRules) > 0 "
+        "| mv-expand vnr = properties.networkAcls.virtualNetworkRules "
+        "| extend ruleId = tostring(vnr.id) "
+        f"| extend isKnown = ruleId has_any (dynamic([{subnet_ids}])), "
+        f"isSuspect = ruleId matches regex '{SUSPECT_PATTERN}' "
+        "| where isKnown or isSuspect "
+        + projection
+    )
 
 
 def query_resource_graph(query: str, subscription: str) -> list[dict]:
@@ -368,14 +381,18 @@ def classify(account: dict, configurations: list[dict], is_dbfs: bool) -> tuple[
     if is_dbfs:
         return "DBFS_MANAGED", "Databricks-managed workspace storage; Databricks owns its firewall"
     if not configurations:
-        if account["publicAccess"] == "Disabled":
+        has_rules = known or account["suspect"]
+        if has_rules and account["publicAccess"] == "Disabled":
             return "INFO_RULES_INERT", (
                 "public network access is Disabled (Private Link only); subnet rules have no effect"
             )
-        if account["defaultAction"].lower() == "allow":
+        if has_rules and account["defaultAction"].lower() == "allow":
             return "INFO_RULES_INERT", "firewall default action is Allow; subnet rules have no effect"
         if known:
             return "NOT_MIGRATED", "no NSP association"
+        if not has_rules:
+            # Only reachable for an account named with --storage-account-names.
+            return "NOT_MIGRATED", "no NSP association and no legacy Databricks rule (account named explicitly)"
         return "REVIEW_UNKNOWN_SUBNET", (
             "subnet looks like Databricks serverless but its subscription is not in the known "
             "list; confirm with Databricks before removing"
