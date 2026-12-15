@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
-"""Migrate Databricks serverless Storage Account rules to an Azure NSP."""
+"""Migrate Databricks serverless Storage Account rules to an Azure NSP.
+
+Safety rules:
+  * An account that is already in an NSP is checked, not assumed done. If its profile has no inbound
+    AzureDatabricksServerless rule (or only another region's tag), it is in enforced mode, or its public
+    network access is 'Secured by perimeter', it is listed as manual action and left unchanged.
+  * Legacy subnet rules are removed only after the association has been re-read from Azure and verified.
+    A failed association removes nothing; a failed removal restores the rules already removed.
+  * A failed query or lookup is an error for that account, never "nothing to do".
+
+Exit code: 0 nothing left to do, 1 manual action needed, 2 errors.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +48,7 @@ SERVERLESS_SUBNET_IDS = (
     "87ff4ec0-9212-4ce0-880d-1b479c031b8e",
 )
 
+# Fallback only: the live AzureDatabricksServerless.* list from Azure is used when available.
 AZURE_LOCATIONS = (
     "AustraliaCentral", "AustraliaCentral2", "AustraliaEast",
     "AustraliaSoutheast", "AustriaEast", "BelgiumCentral", "BrazilSouth",
@@ -56,13 +71,24 @@ AZURE_LOCATIONS = (
     "WestUS3",
 )
 
-## NSP_API, STORAGE_API, RG_API, DENY_API, ARG_API = "2024-07-01", "2023-05-01", "2021-04-01", "2022-04-01", "2022-10-01"
+TAG_PREFIX = "AzureDatabricksServerless"
+# Databricks serverless subnets from a subscription that is not in SERVERLESS_SUBNET_IDS
+# (resource group prod-<region>-snp-... or a kaas-vnet). Reported for review, never changed.
+SUSPECT_PATTERN = r"(?i)/resourcegroups/prod-[^/]*-snp-|/virtualnetworks/kaas-vnet/"
+SUSPECT_RE = re.compile(SUSPECT_PATTERN)
+STORAGE_NAME_RE = re.compile(r"^[a-z0-9]{3,24}$", re.IGNORECASE)
+KNOWN_SUBSCRIPTIONS = {item.lower() for item in SERVERLESS_SUBNET_IDS}
 
 STORAGE_CONFIG_API_VERSION = "2023-05-01"
 DENY_ASSIGNMENT_API_VERSION = "2022-04-01"
 NSP_API_VERSION = "2024-07-01"
 
 LOGGER = logging.getLogger("nsp-migrate")
+
+FAILING = {"NOT_MIGRATED", "UNSAFE_NO_TAG", "UNSAFE_SECURED_BY_PERIMETER"}
+MANUAL = FAILING | {
+    "WARN_REGION_MISMATCH", "WARN_ENFORCED", "WARN_PENDING", "REVIEW_UNKNOWN_SUBNET",
+}
 
 
 class AzureCliError(RuntimeError):
@@ -80,16 +106,23 @@ class StorageAccount:
     service_tag: str
     profile_location: str
     remove_endpoints: bool
+    kind: str = "migrate"  # "migrate" or "cleanup" (already migrated, leftover legacy rules)
 
 
 def configure_logging() -> Path:
     timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    log_path = Path(__file__).resolve().parent / f"nsp-migrate-log_{timestamp}.log"
+    name = f"nsp-migrate-log_{timestamp}.log"
+    log_path = Path(__file__).resolve().parent / name
+    try:
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    except OSError:
+        # The script directory may be read-only (for example an installed copy).
+        log_path = Path(tempfile.gettempdir()) / name
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
     LOGGER.setLevel(logging.INFO)
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     console = logging.StreamHandler()
     console.setFormatter(formatter)
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
     file_handler.setFormatter(formatter)
     LOGGER.addHandler(console)
     LOGGER.addHandler(file_handler)
@@ -100,6 +133,7 @@ def run_az(
     *arguments: str,
     subscription: str | None = None,
     json_output: bool = True,
+    retries: int = 2,
 ):
     command = [
         "az", *arguments, "--only-show-errors",
@@ -107,9 +141,21 @@ def run_az(
     ]
     if subscription:
         command.extend(["--subscription", subscription])
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
-    if result.returncode:
+    for attempt in range(retries + 1):
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if not result.returncode:
+            break
         detail = result.stderr.strip() or result.stdout.strip()
+        transient = any(
+            marker in detail
+            for marker in (
+                "429", "TooManyRequests", "503", "ServiceUnavailable",
+                "timed out", "Connection reset", "Temporary failure",
+            )
+        )
+        if transient and attempt < retries:
+            time.sleep(2 * (attempt + 1))
+            continue
         raise AzureCliError(
             f"Azure CLI command failed ({' '.join(command[:3])}): {detail}"
         )
@@ -133,17 +179,11 @@ def arm_list(url: str, subscription: str) -> list[dict]:
             "rest", "--method", "get", "--url", url,
             subscription=subscription,
         )
+        if not isinstance(response, dict):
+            raise AzureCliError("Azure Resource Manager returned an invalid list response.")
         records.extend(response.get("value", []))
         url = response.get("nextLink", "")
     return records
-
-
-def normalize_location(location: str) -> str:
-    normalized = "global"
-    for candidate in AZURE_LOCATIONS:
-        if candidate.lower() in location.lower():
-            normalized = candidate
-    return normalized
 
 
 def resource_group_and_name(resource_id: str) -> tuple[str, str]:
@@ -165,36 +205,46 @@ def resource_group_and_name(resource_id: str) -> tuple[str, str]:
 def parse_storage_names(raw_names: list[str] | None) -> list[str]:
     if not raw_names:
         return []
-    return [
+    names = [
         name.strip()
         for value in raw_names
         for name in value.split(",")
         if name.strip()
     ]
+    for name in names:
+        if not STORAGE_NAME_RE.match(name):
+            raise ValueError(f"'{name}' is not a valid storage account name.")
+    return names
 
 
 def build_storage_query(storage_names: list[str]) -> str:
+    """One row per legacy subnet rule on accounts that carry a Databricks serverless rule.
+
+    Named accounts are filtered the same way, so an account without a legacy rule is not touched.
+    """
+    subnet_ids = ", ".join(f'"{item}"' for item in SERVERLESS_SUBNET_IDS)
+    query = (
+        "resources "
+        "| where type =~ 'microsoft.storage/storageaccounts' "
+    )
     if storage_names:
         names = ", ".join(
             "'" + name.replace("'", "''") + "'" for name in storage_names
         )
-        return (
-            "resources "
-            "| where type =~ 'microsoft.storage/storageaccounts' "
-            f"| where name in ({names}) "
-            "| project name, id, location "
-            "| summarize by id, name, location"
-        )
-    subnet_ids = ", ".join(f'"{item}"' for item in SERVERLESS_SUBNET_IDS)
-    return (
-        "resources "
-        "| where type =~ 'microsoft.storage/storageaccounts' "
+        query += f"| where name in~ ({names}) "
+    query += (
         "| where array_length(properties.networkAcls.virtualNetworkRules) > 0 "
         "| mv-expand vnr = properties.networkAcls.virtualNetworkRules "
-        f"| where vnr.id has_any (dynamic([{subnet_ids}])) "
-        "| project name, id, location "
-        "| summarize by id, name, location"
+        "| extend ruleId = tostring(vnr.id) "
+        f"| extend isKnown = ruleId has_any (dynamic([{subnet_ids}])), "
+        f"isSuspect = ruleId matches regex '{SUSPECT_PATTERN}' "
+        "| where isKnown or isSuspect "
+        "| project id, name, location, resourceGroup, isKnown, isSuspect, "
+        "publicAccess = tostring(properties.publicNetworkAccess), "
+        "defaultAction = tostring(properties.networkAcls.defaultAction), "
+        "pe = array_length(properties.privateEndpointConnections)"
     )
+    return query
 
 
 def query_resource_graph(query: str, subscription: str) -> list[dict]:
@@ -208,10 +258,74 @@ def query_resource_graph(query: str, subscription: str) -> list[dict]:
         if skip_token:
             arguments.extend(["--skip-token", skip_token])
         page = run_az(*arguments, subscription=subscription)
+        if not isinstance(page, dict):
+            raise AzureCliError("Azure Resource Graph returned an invalid query response.")
         results.extend(page.get("data", []))
-        skip_token = page.get("$skipToken") or page.get("skipToken")
+        # Azure CLI returns the continuation token as 'skip_token'.
+        skip_token = (
+            page.get("skip_token") or page.get("$skipToken") or page.get("skipToken")
+        )
         if not skip_token:
             return results
+
+
+def group_accounts(rows: list[dict]) -> list[dict]:
+    """Collapse the per-rule rows into one record per storage account."""
+    accounts: dict[str, dict] = {}
+    for row in rows:
+        account = accounts.setdefault(
+            row["id"].lower(),
+            {
+                "id": row["id"], "name": row["name"],
+                "location": row.get("location") or "",
+                "resourceGroup": row.get("resourceGroup") or "",
+                "publicAccess": row.get("publicAccess") or "",
+                "defaultAction": row.get("defaultAction") or "",
+                "pe": row.get("pe") or 0,
+                "known": 0, "suspect": 0,
+            },
+        )
+        if row.get("isKnown"):
+            account["known"] += 1
+        elif row.get("isSuspect"):
+            account["suspect"] += 1
+    return sorted(accounts.values(), key=lambda item: item["name"])
+
+
+def is_known_rule(rule_id: str) -> bool:
+    match = re.match(r"/subscriptions/([^/]+)/", rule_id or "", re.IGNORECASE)
+    return bool(match) and match.group(1).lower() in KNOWN_SUBSCRIPTIONS
+
+
+def live_account(account_id: str, subscription: str) -> dict:
+    """Read an account straight from ARM (no Resource Graph lag) in the same shape as group_accounts."""
+    resource_group, name = resource_group_and_name(account_id)
+    show = run_az(
+        "storage", "account", "show", "--name", name,
+        "--resource-group", resource_group, subscription=subscription,
+    )
+    if not isinstance(show, dict):
+        raise AzureCliError(f"Could not read Storage Account '{name}'.")
+    rule_set = show.get("networkRuleSet") or {}
+    rule_ids = [
+        item.get("virtualNetworkResourceId") or ""
+        for item in rule_set.get("virtualNetworkRules") or []
+    ]
+    known_rules = [rule for rule in rule_ids if is_known_rule(rule)]
+    return {
+        "id": show.get("id") or account_id, "name": name,
+        "location": show.get("location") or "",
+        "resourceGroup": resource_group,
+        "publicAccess": show.get("publicNetworkAccess") or "",
+        "defaultAction": rule_set.get("defaultAction") or "",
+        "pe": len(show.get("privateEndpointConnections") or []),
+        "known": len(known_rules),
+        "suspect": len([
+            rule for rule in rule_ids
+            if rule not in known_rules and SUSPECT_RE.search(rule)
+        ]),
+        "known_rules": known_rules,
+    }
 
 
 def has_deny_assignment(resource_id: str, subscription: str) -> bool:
@@ -222,30 +336,102 @@ def has_deny_assignment(resource_id: str, subscription: str) -> bool:
     return bool(arm_list(url, subscription))
 
 
-def has_nsp_configuration(resource_id: str, subscription: str) -> bool:
+def get_nsp_configurations(resource_id: str, subscription: str) -> list[dict]:
+    """NSP associations of a storage account, with the inbound service tags of each profile."""
     url = (
         f"{resource_id}/networkSecurityPerimeterConfigurations"
         f"?api-version={STORAGE_CONFIG_API_VERSION}"
     )
-    return bool(arm_list(url, subscription))
+    configurations = []
+    for item in arm_list(url, subscription):
+        properties = item.get("properties") or {}
+        profile = properties.get("profile") or {}
+        tags = set()
+        for rule in profile.get("accessRules") or []:
+            rule_properties = rule.get("properties") or {}
+            if str(rule_properties.get("direction", "")).lower() == "inbound":
+                tags.update(rule_properties.get("serviceTags") or [])
+        perimeter_id = (properties.get("networkSecurityPerimeter") or {}).get("id", "")
+        configurations.append({
+            "nsp": perimeter_id.split("/")[-1],
+            "profile": profile.get("name", ""),
+            "mode": (properties.get("resourceAssociation") or {}).get("accessMode", ""),
+            "state": properties.get("provisioningState", ""),
+            "tags": sorted(tag for tag in tags if tag.lower().startswith(TAG_PREFIX.lower())),
+        })
+    return configurations
 
 
-def get_serverless_vnet_rules(
-    account_name: str, subscription: str
-) -> list[dict]:
-    escaped_name = account_name.replace("'", "''")
-    subnet_ids = ", ".join(f'"{item}"' for item in SERVERLESS_SUBNET_IDS)
-    query = (
-        "resources "
-        "| where type =~ 'microsoft.storage/storageaccounts' "
-        f"| where name =~ '{escaped_name}' "
-        "| where array_length(properties.networkAcls.virtualNetworkRules) > 0 "
-        "| mv-expand vnr = properties.networkAcls.virtualNetworkRules "
-        f"| where vnr.id has_any (dynamic([{subnet_ids}])) "
-        "| project id, vnetRuleId = tostring(vnr.id) "
-        "| summarize by id, vnetRuleId"
+def classify(account: dict, configurations: list[dict], is_dbfs: bool) -> tuple[str, str]:
+    """Return (status, note) from already-gathered facts. Pure function."""
+    known = account["known"]
+    if is_dbfs:
+        return "DBFS_MANAGED", "Databricks-managed workspace storage; Databricks owns its firewall"
+    if not configurations:
+        if account["publicAccess"] == "Disabled":
+            return "INFO_RULES_INERT", (
+                "public network access is Disabled (Private Link only); subnet rules have no effect"
+            )
+        if account["defaultAction"].lower() == "allow":
+            return "INFO_RULES_INERT", "firewall default action is Allow; subnet rules have no effect"
+        if known:
+            return "NOT_MIGRATED", "no NSP association"
+        return "REVIEW_UNKNOWN_SUBNET", (
+            "subnet looks like Databricks serverless but its subscription is not in the known "
+            "list; confirm with Databricks before removing"
+        )
+
+    configuration = configurations[0]
+    note = (
+        f"NSP '{configuration['nsp']}' profile '{configuration['profile']}' "
+        f"mode {configuration['mode'] or '-'}"
     )
-    return query_resource_graph(query, subscription)
+    if len(configurations) > 1:
+        note += f" ({len(configurations)} configurations returned; evaluating the first)"
+    if account["publicAccess"] == "SecuredByPerimeter":
+        return "UNSAFE_SECURED_BY_PERIMETER", (
+            note + "; public access is 'Secured by perimeter', which breaks serverless access "
+            "to Unity Catalog external locations; set it to 'Enabled from selected networks'"
+        )
+    tags = [tag.lower() for tag in configuration["tags"]]
+    if not tags:
+        return "UNSAFE_NO_TAG", (
+            note + "; the profile has no inbound AzureDatabricksServerless rule. An account can be "
+            "in only one NSP: add the inbound service-tag rule to that profile"
+        )
+    location = account["location"].lower().replace(" ", "")
+    if TAG_PREFIX.lower() not in tags and f"{TAG_PREFIX.lower()}.{location}" not in tags:
+        return "WARN_REGION_MISMATCH", (
+            note + f"; tags {configuration['tags']} do not cover '{account['location']}'"
+        )
+    if configuration["mode"].lower() == "enforced":
+        return "WARN_ENFORCED", note + "; transition mode is recommended"
+    if configuration["state"] and configuration["state"].lower() != "succeeded":
+        return "WARN_PENDING", note + f"; provisioning state {configuration['state']}"
+    return ("OK_LEFTOVER" if known else "OK"), note
+
+
+def resolve_region_tags(subscription: str) -> dict[str, str]:
+    """Map lower-case region -> region name used in the AzureDatabricksServerless.<Region> tag."""
+    try:
+        names = run_az(
+            "network", "list-service-tags", "--location", "eastus",
+            "--query", f"values[?starts_with(name,'{TAG_PREFIX}.')].name",
+            subscription=subscription,
+        )
+    except AzureCliError as error:
+        LOGGER.warning("Could not read the live service tag list (%s); using the built-in list.", error)
+        names = None
+    if names:
+        regions = [name.split(".", 1)[1] for name in names]
+    else:
+        regions = list(AZURE_LOCATIONS)
+    return {region.lower(): region for region in regions}
+
+
+def region_for(location: str, region_tags: dict[str, str]) -> str | None:
+    """Exact match only: an unknown region never silently falls back to another tag."""
+    return region_tags.get(location.lower().replace(" ", ""))
 
 
 def ask(prompt: str, default: str) -> str:
@@ -278,9 +464,43 @@ def ensure_resource_group(resource_group: str, location: str, subscription: str)
     )
 
 
+def ensure_profile_rule(
+    profile_id: str, service_tag: str, access_rule_name: str, subscription: str
+) -> None:
+    """Make sure the profile has the inbound service-tag rule (repairs a profile that lacks it)."""
+    rules_url = f"{profile_id}/accessRules?api-version={NSP_API_VERSION}"
+
+    def has_rule() -> bool:
+        for rule in arm_list(rules_url, subscription):
+            properties = rule.get("properties") or {}
+            if str(properties.get("direction", "")).lower() == "inbound" and any(
+                tag.lower() == service_tag.lower()
+                for tag in properties.get("serviceTags") or []
+            ):
+                return True
+        return False
+
+    if has_rule():
+        LOGGER.info("Inbound service-tag rule '%s' already exists.", service_tag)
+        return
+    body = {"properties": {"direction": "Inbound", "serviceTags": [service_tag]}}
+    url = f"{profile_id}/accessRules/{access_rule_name}?api-version={NSP_API_VERSION}"
+    LOGGER.info("Creating inbound service-tag rule '%s'.", service_tag)
+    run_az(
+        "rest", "--method", "put", "--url", url,
+        "--body", json.dumps(body),
+        subscription=subscription,
+    )
+    if not has_rule():
+        raise AzureCliError(
+            f"The inbound rule '{service_tag}' could not be read back from profile '{profile_id}'."
+        )
+
+
 def ensure_nsp_and_profiles(
-    args: argparse.Namespace, locations: list[str], subscription: str
+    args: argparse.Namespace, profile_tags: dict[str, str], subscription: str
 ) -> str:
+    """Create the NSP, one profile per location and each profile's rule. profile_tags: location -> tag."""
     ensure_resource_group(args.resource_group, args.azure_region, subscription)
     perimeters = run_az(
         "network", "perimeter", "list", "--resource-group", args.resource_group,
@@ -304,7 +524,6 @@ def ensure_nsp_and_profiles(
     if not perimeter_id:
         raise AzureCliError("The NSP response did not contain its resource ID.")
 
-    profile_locations = ["global", *locations]
     profiles = run_az(
         "network", "perimeter", "profile", "list",
         "--perimeter-name", args.nsp_name,
@@ -312,99 +531,72 @@ def ensure_nsp_and_profiles(
         subscription=subscription,
     )
     existing = {item.get("name", "").lower() for item in profiles}
-    for location in dict.fromkeys(profile_locations):
+    for location, service_tag in profile_tags.items():
         profile_name = f"{args.nsp_profile}-{location}"
         if profile_name.lower() in existing:
             LOGGER.info(
                 "Network Security Perimeter Profile '%s' already exists.",
                 profile_name,
             )
-            continue
-        LOGGER.info("Creating Network Security Perimeter Profile '%s'.", profile_name)
-        profile = run_az(
-            "network", "perimeter", "profile", "create",
-            "--name", profile_name,
-            "--perimeter-name", args.nsp_name,
-            "--resource-group", args.resource_group,
-            subscription=subscription,
-        )
-        profile_id = profile.get("id") or (
-            f"{perimeter_id}/profiles/{profile_name}"
-        )
-        service_tag = (
-            "AzureDatabricksServerless"
-            if location == "global"
-            else f"AzureDatabricksServerless.{location}"
-        )
+            profile_id = f"{perimeter_id}/profiles/{profile_name}"
+        else:
+            LOGGER.info("Creating Network Security Perimeter Profile '%s'.", profile_name)
+            profile = run_az(
+                "network", "perimeter", "profile", "create",
+                "--name", profile_name,
+                "--perimeter-name", args.nsp_name,
+                "--resource-group", args.resource_group,
+                subscription=subscription,
+            )
+            profile_id = profile.get("id") or f"{perimeter_id}/profiles/{profile_name}"
         access_rule_name = (
             "Allow-AzureDatabricks-Serverless"
             if location == "global"
             else f"Allow-AzureDatabricks-Serverless-{location}"
         )
-        body = {
-            "properties": {
-                "direction": "Inbound",
-                "serviceTags": [service_tag],
-            }
-        }
-        url = (
-            f"{profile_id}/accessRules/{access_rule_name}"
-            f"?api-version={NSP_API_VERSION}"
-        )
-        LOGGER.info("Creating inbound service-tag rule '%s'.", service_tag)
-        run_az(
-            "rest", "--method", "put", "--url", url,
-            "--body", json.dumps(body),
-            subscription=subscription,
-        )
+        ensure_profile_rule(profile_id, service_tag, access_rule_name, subscription)
     return perimeter_id
 
 
-def choose_accounts(
-    candidates: list[dict], subscription: str
-) -> list[tuple[dict, str, str]]:
-    eligible = []
-    for item in candidates:
-        name = item["name"]
-        resource_id = item["id"]
-        location = item.get("location") or ""
-        LOGGER.info("Evaluating Storage Account '%s' in '%s'.", name, location)
-        if has_deny_assignment(resource_id, subscription):
-            LOGGER.info("Skipping '%s': identified as workspace default storage (DBFS).", name)
-            continue
-        if has_nsp_configuration(resource_id, subscription):
-            LOGGER.info("Skipping '%s': already associated with an NSP.", name)
-            continue
-        resource_group, _ = resource_group_and_name(resource_id)
-        eligible.append((item, resource_group, normalize_location(location)))
-    return eligible
+def evaluate_account(account: dict, subscription: str) -> tuple[str, str]:
+    """Live-read the NSP state of one discovered account and classify it. Raises AzureCliError."""
+    is_dbfs = has_deny_assignment(account["id"], subscription)
+    configurations = [] if is_dbfs else get_nsp_configurations(account["id"], subscription)
+    return classify(account, configurations, is_dbfs)
 
 
 def plan_associations(
     args: argparse.Namespace,
-    eligible: list[tuple[dict, str, str]],
+    eligible: list[tuple[dict, str, str | None, str]],
     perimeter_id: str,
 ) -> list[StorageAccount]:
+    """eligible: (account, status, region or None, kind). Interactive mode asks per account."""
     plans = []
-    for item, resource_group, location in eligible:
-        profile_location = location
-        if args.interactive and args.use_global_profile:
+    for item, _status, region, kind in eligible:
+        profile_location = region or "global"
+        if kind == "migrate" and args.interactive and args.use_global_profile and region:
             selection = ask(
                 f"For '{item['name']}', use [R]egional profile "
-                f"('{location}') or [G]lobal profile",
+                f"('{region}') or [G]lobal profile",
                 "R",
             ).upper()
             if selection == "G":
                 profile_location = "global"
+        elif kind == "migrate" and not region and not args.use_global_profile:
+            continue
+        elif kind == "migrate" and args.use_global_profile and not args.interactive:
+            profile_location = "global"
         profile_name = f"{args.nsp_profile}-{profile_location}"
         service_tag = (
-            "AzureDatabricksServerless"
-            if profile_location == "global"
-            else f"AzureDatabricksServerless.{profile_location}"
+            TAG_PREFIX if profile_location == "global"
+            else f"{TAG_PREFIX}.{profile_location}"
         )
+        if kind == "cleanup":
+            # Already associated: the existing association is used as is.
+            profile_name, service_tag, profile_location = "(existing)", "(existing)", "(existing)"
         remove_endpoints = args.remove_serverless_service_endpoints
         if args.interactive:
-            if ask(
+            if kind == "migrate" and ask(
                 f"Associate '{item['name']}' with NSP '{args.nsp_name}' "
                 f"using profile '{profile_name}'? [Y/N]",
                 "Y",
@@ -419,64 +611,106 @@ def plan_associations(
                 ).upper()
                 == "Y"
             )
+            if kind == "cleanup" and not remove_endpoints:
+                continue
         plans.append(
             StorageAccount(
                 name=item["name"],
                 resource_id=item["id"],
-                resource_group=resource_group,
-                location=item.get("location") or "",
+                resource_group=item["resourceGroup"],
+                location=item["location"],
                 profile_name=profile_name,
-                profile_id=f"{perimeter_id}/profiles/{profile_name}",
+                profile_id="" if kind == "cleanup" else f"{perimeter_id}/profiles/{profile_name}",
                 service_tag=service_tag,
                 profile_location=profile_location,
                 remove_endpoints=remove_endpoints,
+                kind=kind,
             )
         )
     return plans
 
 
+def wait_until_safe(
+    account: StorageAccount, subscription: str, timeout: int, interval: int = 10
+) -> tuple[dict, str, str]:
+    """Re-read the account until its NSP path is verified (OK / OK_LEFTOVER) or the timeout passes."""
+    deadline = time.time() + timeout
+    while True:
+        facts = live_account(account.resource_id, subscription)
+        status, note = classify(
+            facts, get_nsp_configurations(account.resource_id, subscription), False
+        )
+        if status in ("OK", "OK_LEFTOVER") or time.time() >= deadline:
+            return facts, status, note
+        time.sleep(interval)
+
+
 def remove_serverless_service_endpoints(
-    account: StorageAccount, subscription: str
+    args: argparse.Namespace, account: StorageAccount, subscription: str, wait: bool
 ) -> None:
-    rules = get_serverless_vnet_rules(account.name, subscription)
-    for rule in rules:
-        _, account_name = resource_group_and_name(rule["id"])
+    """Remove the known legacy subnet rules, but only after the NSP path has been verified."""
+    facts, status, note = wait_until_safe(account, subscription, 0)
+    if status != "OK_LEFTOVER":
+        if status == "OK":
+            LOGGER.info("'%s' has no legacy serverless rules left.", account.name)
+            return
+        raise AzureCliError(
+            f"Refusing to remove rules from '{account.name}': NSP path is {status} ({note})."
+        )
+    if wait and args.propagation_wait_seconds:
         LOGGER.info(
-            "Removing serverless service endpoint rule '%s' from '%s'.",
-            rule["vnetRuleId"], account_name,
+            "Waiting %s s for the NSP association to propagate before removing rules.",
+            args.propagation_wait_seconds,
         )
-        run_az(
-            "storage", "account", "network-rule", "remove",
-            "--resource-group", account.resource_group,
-            "--account-name", account_name,
-            "--subnet", rule["vnetRuleId"],
-            subscription=subscription,
+        time.sleep(args.propagation_wait_seconds)
+    removed = []
+    try:
+        for rule_id in facts["known_rules"]:
+            LOGGER.info(
+                "Removing serverless service endpoint rule '%s' from '%s'.",
+                rule_id, account.name,
+            )
+            run_az(
+                "storage", "account", "network-rule", "remove",
+                "--resource-group", account.resource_group,
+                "--account-name", account.name,
+                "--subnet", rule_id,
+                subscription=subscription,
+            )
+            removed.append(rule_id)
+        after, status, note = wait_until_safe(account, subscription, 0)
+        if status != "OK" or after["known"]:
+            raise AzureCliError(
+                f"Post-removal check failed for '{account.name}': {status}, "
+                f"{after['known']} legacy rule(s) left."
+            )
+    except AzureCliError:
+        LOGGER.error(
+            "Removal failed for '%s'; restoring %d removed rule(s).", account.name, len(removed)
         )
+        for rule_id in removed:
+            try:
+                run_az(
+                    "storage", "account", "network-rule", "add",
+                    "--resource-group", account.resource_group,
+                    "--account-name", account.name,
+                    "--subnet", rule_id,
+                    subscription=subscription,
+                )
+            except AzureCliError as restore_error:
+                LOGGER.error("ROLLBACK FAILED for '%s' on '%s': %s", rule_id, account.name, restore_error)
+        raise
+    LOGGER.info("Removed %d serverless service endpoint rule(s) for '%s'.", len(removed), account.name)
 
 
-def apply_associations(
-    args: argparse.Namespace, plans: list[StorageAccount], subscription: str
-) -> None:
-    LOGGER.info("Summary of associations and service endpoint removals:")
-    for account in plans:
-        LOGGER.info(
-            "Storage Account: %s | NSP: %s | Profile: %s | Location: %s | "
-            "Service Tag: %s | Resource Group: %s | Remove Service Endpoints: %s",
-            account.name, args.nsp_name, account.profile_name,
-            account.profile_location, account.service_tag,
-            account.resource_group, account.remove_endpoints,
-        )
-    if args.dry_run_mode:
-        LOGGER.info("Dry run enabled; no associations or endpoint rules will be changed.")
-        return
-
-    for account in plans:
-        if has_nsp_configuration(account.resource_id, subscription):
+def apply_account(args: argparse.Namespace, account: StorageAccount, subscription: str) -> None:
+    if account.kind == "migrate":
+        if get_nsp_configurations(account.resource_id, subscription):
             LOGGER.info(
                 "Skipping '%s': it acquired an NSP association before processing.",
                 account.name,
             )
-            continue
+            return
         run_az(
             "network", "perimeter", "association", "create",
             "--association-name", f"{account.name}-Assoc",
@@ -487,15 +721,51 @@ def apply_associations(
             "--access-mode", "Learning",
             subscription=subscription,
         )
+        _, status, note = wait_until_safe(
+            account, subscription, args.verify_timeout_seconds
+        )
+        if status not in ("OK", "OK_LEFTOVER"):
+            raise AzureCliError(
+                f"Association of '{account.name}' was created but is not safe yet: "
+                f"{status} ({note}). No legacy rules were removed."
+            )
         LOGGER.info(
-            "Associated '%s' with NSP '%s' using profile '%s' in Learning mode.",
+            "Associated '%s' with NSP '%s' using profile '%s' in Learning mode (verified).",
             account.name, args.nsp_name, account.profile_name,
         )
-        if account.remove_endpoints:
-            remove_serverless_service_endpoints(account, subscription)
-            LOGGER.info("Removed serverless service endpoints for '%s'.", account.name)
-        else:
-            LOGGER.info("Keeping serverless service endpoints for '%s'.", account.name)
+    if account.remove_endpoints:
+        remove_serverless_service_endpoints(
+            args, account, subscription, wait=account.kind == "migrate"
+        )
+    else:
+        LOGGER.info("Keeping serverless service endpoints for '%s'.", account.name)
+
+
+def apply_associations(
+    args: argparse.Namespace, plans: list[StorageAccount], subscription: str
+) -> list[str]:
+    """Apply every plan; one account failing does not stop the others. Returns the error messages."""
+    LOGGER.info("Summary of associations and service endpoint removals:")
+    for account in plans:
+        LOGGER.info(
+            "Storage Account: %s | Action: %s | NSP: %s | Profile: %s | Location: %s | "
+            "Service Tag: %s | Resource Group: %s | Remove Service Endpoints: %s",
+            account.name, account.kind, args.nsp_name, account.profile_name,
+            account.profile_location, account.service_tag,
+            account.resource_group, account.remove_endpoints,
+        )
+    if args.dry_run_mode:
+        LOGGER.info("Dry run enabled; no associations or endpoint rules will be changed.")
+        return []
+
+    errors = []
+    for account in plans:
+        try:
+            apply_account(args, account, subscription)
+        except (AzureCliError, ValueError) as error:
+            LOGGER.error("%s: %s", account.name, error)
+            errors.append(f"{account.name}: {error}")
+    return errors
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -525,17 +795,34 @@ def create_parser() -> argparse.ArgumentParser:
         "--remove-serverless-service-endpoints",
         "--Remove_Serverless_ServiceEndpoints",
         action="store_true",
-        help="Remove matching VNet rules after association in unattended mode.",
+        help=(
+            "Remove the legacy Databricks serverless VNet rules after the association is verified. "
+            "Also applies to accounts that were migrated earlier and still carry legacy rules."
+        ),
     )
     parser.add_argument(
         "--use-global-profile", "--Use_Global_Profile",
         action="store_true",
-        help="In interactive mode, offer a global profile for each account.",
+        help=(
+            "Use the global profile (service tag AzureDatabricksServerless, all regions) instead of the "
+            "regional one: for every account when unattended, offered per account when interactive. "
+            "Also the only option for regions that have no regional tag."
+        ),
     )
     parser.add_argument(
         "--dry-run-mode", "--Dry_Run_Mode",
         action="store_true",
         help="Discover and report planned changes without modifying Azure resources.",
+    )
+    parser.add_argument(
+        "--propagation-wait-seconds", "--Propagation_Wait_Seconds",
+        type=int, default=60,
+        help="Seconds to wait after the association is verified and before legacy rules are removed.",
+    )
+    parser.add_argument(
+        "--verify-timeout-seconds", "--Verify_Timeout_Seconds",
+        type=int, default=120,
+        help="How long to wait for a new association to read back as safe before treating it as failed.",
     )
     return parser
 
@@ -548,47 +835,111 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ensure_cli_prerequisites(args.subscription_id)
         query = build_storage_query(parse_storage_names(args.storage_account_names))
-        candidates = query_resource_graph(query, args.subscription_id)
-        eligible = choose_accounts(candidates, args.subscription_id)
-        LOGGER.info(
-            "Found %d eligible Storage Account(s).", len(eligible)
-        )
-        if not eligible:
-            LOGGER.info("No Storage Accounts matched; no NSP work is required.")
-            return 0
+        accounts = group_accounts(query_resource_graph(query, args.subscription_id))
+        region_tags = resolve_region_tags(args.subscription_id)
 
-        LOGGER.info("Storage Accounts identified for migration:")
-        for item, resource_group, _ in eligible:
-            LOGGER.info(
-                "- %s | Resource Group: %s | Location: %s",
-                item["name"], resource_group, item.get("location", ""),
-            )
-        if args.interactive and ask(
-            "Continue migrating the identified Storage Accounts? [Y/N]", "Y"
-        ).upper() != "Y":
-            LOGGER.info("Exiting as requested.")
-            return 0
+        eligible: list[tuple[dict, str, str | None, str]] = []
+        manual: list[str] = []
+        errors: list[str] = []
+        for account in accounts:
+            name, location = account["name"], account["location"]
+            LOGGER.info("Evaluating Storage Account '%s' in '%s'.", name, location)
+            try:
+                status, note = evaluate_account(account, args.subscription_id)
+            except AzureCliError as error:
+                LOGGER.error("Lookup failed for '%s'; account NOT evaluated: %s", name, error)
+                errors.append(f"{name}: lookup failed: {error}")
+                continue
+            extra = ""
+            if account["suspect"] and status != "REVIEW_UNKNOWN_SUBNET":
+                extra = (
+                    f"; {account['suspect']} unlisted Databricks-looking subnet rule(s) "
+                    "kept for review"
+                )
+            LOGGER.info("  %s: %s%s", status, note, extra)
+            if status == "NOT_MIGRATED":
+                region = region_for(location, region_tags)
+                if region is None and not args.use_global_profile:
+                    manual.append(
+                        f"{name}: no {TAG_PREFIX} tag exists for region '{location}'; "
+                        "use private endpoints or rerun with --use-global-profile"
+                    )
+                    continue
+                if account["pe"]:
+                    LOGGER.warning(
+                        "Storage Account '%s' has private endpoint connections. Manual review of "
+                        "its private endpoints and resource firewall is strongly recommended.",
+                        name,
+                    )
+                eligible.append((account, status, region, "migrate"))
+            elif status == "OK_LEFTOVER":
+                if args.remove_serverless_service_endpoints:
+                    eligible.append((account, status, None, "cleanup"))
+            elif status in MANUAL:
+                manual.append(f"{name}: {status}: {note}")
 
-        unique_locations = list(dict.fromkeys(location for _, _, location in eligible))
-        if args.dry_run_mode:
+        LOGGER.info("Found %d Storage Account(s) to act on.", len(eligible))
+        for account, _, _, kind in eligible:
             LOGGER.info(
-                "Dry run enabled; skipping creation of resource group, NSP, and profiles."
+                "- %s | %s | Resource Group: %s | Location: %s",
+                account["name"], kind, account["resourceGroup"], account["location"],
             )
-            perimeter_id = (
-                f"/subscriptions/{args.subscription_id}/resourceGroups/"
-                f"{args.resource_group}/providers/Microsoft.Network/"
-                f"networkSecurityPerimeters/{args.nsp_name}"
-            )
+
+        apply_errors: list[str] = []
+        if eligible:
+            if args.interactive and ask(
+                "Continue migrating the identified Storage Accounts? [Y/N]", "Y"
+            ).upper() != "Y":
+                LOGGER.info("Exiting as requested.")
+                return 0
+            planned_tags = {}
+            for account, _, region, kind in eligible:
+                if kind != "migrate":
+                    continue
+                use_region = region and not (args.use_global_profile and not args.interactive)
+                planned_tags[region if use_region else "global"] = (
+                    f"{TAG_PREFIX}.{region}" if use_region else TAG_PREFIX
+                )
+            if args.interactive and args.use_global_profile:
+                planned_tags.setdefault("global", TAG_PREFIX)
+            if args.dry_run_mode:
+                LOGGER.info(
+                    "Dry run enabled; skipping creation of resource group, NSP, and profiles."
+                )
+                perimeter_id = (
+                    f"/subscriptions/{args.subscription_id}/resourceGroups/"
+                    f"{args.resource_group}/providers/Microsoft.Network/"
+                    f"networkSecurityPerimeters/{args.nsp_name}"
+                )
+            elif planned_tags:
+                perimeter_id = ensure_nsp_and_profiles(
+                    args, planned_tags, args.subscription_id
+                )
+            else:
+                perimeter_id = (
+                    f"/subscriptions/{args.subscription_id}/resourceGroups/"
+                    f"{args.resource_group}/providers/Microsoft.Network/"
+                    f"networkSecurityPerimeters/{args.nsp_name}"
+                )
+            plans = plan_associations(args, eligible, perimeter_id)
+            apply_errors = apply_associations(args, plans, args.subscription_id)
         else:
-            perimeter_id = ensure_nsp_and_profiles(
-                args, unique_locations, args.subscription_id
-            )
-        plans = plan_associations(args, eligible, perimeter_id)
-        apply_associations(args, plans, args.subscription_id)
-        return 0
-    except (AzureCliError, RuntimeError, ValueError) as error:
+            LOGGER.info("No Storage Account needs an association or a rule removal.")
+
+        errors.extend(apply_errors)
+        if manual:
+            LOGGER.warning("Manual action needed (nothing was changed on these accounts):")
+            for item in manual:
+                LOGGER.warning("- %s", item)
+        if errors:
+            LOGGER.error("Errors:")
+            for item in errors:
+                LOGGER.error("- %s", item)
+            return 2
+        return 1 if manual else 0
+    except (AzureCliError, RuntimeError, ValueError, KeyError) as error:
         LOGGER.error("%s", error)
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

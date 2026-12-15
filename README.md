@@ -102,3 +102,13 @@ python3 ./nsp-migrate-python.pl \
 ```
 
 Interactive mode is the default. Use `--no-interactive` for unattended operation, `--dry-run-mode` to report without making changes, `--remove-serverless-service-endpoints` to remove matching service endpoints after association, and `--storage-account-names account1,account2` to target specific accounts. Run with `--help` for all options.
+
+Safety behavior (same rules as the PowerShell script):
+
+* Legacy subnet rules are removed only after the association has been re-read from Azure and verified (`--verify-timeout-seconds`, default 120; then `--propagation-wait-seconds`, default 60). A failed association removes nothing; a failed removal restores the rules already removed. With `--remove-serverless-service-endpoints`, leftover rules are also removed from accounts migrated by an earlier run.
+* An account that is already in an NSP is checked, not assumed done. If its profile has no inbound `AzureDatabricksServerless` rule (or only another region's tag), it is in enforced mode, or its public network access is `SecuredByPerimeter`, it is listed as manual action and left unchanged (a storage account can be in only one NSP).
+* The regional service tag is matched exactly against the live `AzureDatabricksServerless.*` list. A region without a regional tag is not associated unless `--use-global-profile` is set; with that flag, unattended runs use the global profile for every account.
+* Accounts whose legacy rules have no effect (firewall default action Allow, or public network access Disabled) are skipped. Subnet rules that look like Databricks serverless but come from a subscription that is not in the script's list are reported for review and never removed.
+* One account failing does not stop the others. Exit code: `0` nothing left to do, `1` manual action needed, `2` errors.
+
+`nsp-check-python.pl` is read-only and reports one status per account (`NOT_MIGRATED`, `UNSAFE_NO_TAG`, `UNSAFE_SECURED_BY_PERIMETER`, `WARN_REGION_MISMATCH`, `WARN_ENFORCED`, `WARN_PENDING`, `INFO_RULES_INERT`, `REVIEW_UNKNOWN_SUBNET`, `OK_LEFTOVER`, `OK`, `DBFS_MANAGED`, `UNKNOWN_ERROR`) with the same exit codes. See the [PowerShell notes](./nsp-check-README.md) for what each status means.
